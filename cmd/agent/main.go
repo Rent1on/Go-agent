@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"server-agent/internal/auth"
+	"server-agent/internal/docker"
 	"server-agent/internal/metrics"
 	"server-agent/internal/power"
 )
@@ -62,10 +63,37 @@ func main() {
 		log.Fatal("AGENT_TOKEN must be set and at least 32 characters long")
 	}
 
+	dockerSock := os.Getenv("DOCKER_SOCK")
+	if dockerSock == "" {
+		dockerSock = "/var/run/docker.sock"
+	}
+	dockerClient := docker.NewClient(dockerSock)
+
+	_ = metrics.Collect()
+
 	mux := http.NewServeMux()
 
 	mux.Handle("GET /api/v1/status", auth.Middleware(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, metrics.Collect())
+	})))
+
+	mux.Handle("GET /api/v1/docker", auth.Middleware(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		list, err := dockerClient.ListContainers(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	})))
+
+	mux.Handle("POST /api/v1/docker/{id}/{action}", auth.Middleware(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		action := r.PathValue("action")
+		if err := dockerClient.Action(r.Context(), id, action); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "id": id, "action": action})
 	})))
 
 	mux.Handle("POST /api/v1/power/reboot", auth.Middleware(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
