@@ -1,0 +1,115 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"server-agent/internal/auth"
+	"server-agent/internal/metrics"
+	"server-agent/internal/power"
+)
+
+func loadDotEnv(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		if os.Getenv(k) == "" {
+			_ = os.Setenv(k, v)
+		}
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func main() {
+	loadDotEnv(".env")
+
+	listenAddr := os.Getenv("AGENT_LISTEN")
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:8090"
+	}
+
+	token := os.Getenv("AGENT_TOKEN")
+	if len(token) < 32 {
+		log.Fatal("AGENT_TOKEN must be set and at least 32 characters long")
+	}
+
+	mux := http.NewServeMux()
+
+	mux.Handle("GET /api/v1/status", auth.Middleware(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, metrics.Collect())
+	})))
+
+	mux.Handle("POST /api/v1/power/reboot", auth.Middleware(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "rebooting"})
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			if err := power.Execute(power.ActionReboot); err != nil {
+				log.Printf("reboot error: %v", err)
+			}
+		}()
+	})))
+
+	mux.Handle("POST /api/v1/power/shutdown", auth.Middleware(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "shutting_down"})
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			if err := power.Execute(power.ActionShutdown); err != nil {
+				log.Printf("shutdown error: %v", err)
+			}
+		}()
+	})))
+
+	srv := &http.Server{
+		Addr:              listenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 3 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+
+	go func() {
+		log.Printf("server-agent listening on %s", listenAddr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal("listen error: %v", err)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+
+	log.Println("shutting down agent...")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+}
