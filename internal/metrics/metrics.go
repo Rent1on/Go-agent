@@ -89,7 +89,7 @@ func readCPUUsagePct() float64 {
 
 	deltaTotal := cur.total - prevCPU.total
 	deltaIdle := cur.idle - prevCPU.idle
-	prevCPU &cur
+	prevCPU = &cur
 
 	if deltaTotal == 0 || cur.total < prevCPU.total {
 		return 0
@@ -105,7 +105,112 @@ func readCPUUsagePct() float64 {
 }
 
 func readCPUSample() (cpuSample, bool) {
-	data, err :=
+	data, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return cpuSample{}, false
+	}
+
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "cpu ") {
+			continue
+		}
+		fields := strings.Fields(line)[1:]
+		if len(fields) < 4 {
+			return cpuSample{}, false
+		}
+		var vals []uint64
+		for _, f := range fields {
+			v, err := strconv.ParseUint(f, 10, 64)
+			if err != nil {
+				return cpuSample{}, false
+			}
+			vals = append(vals, v)
+		}
+		idle := vals[3]
+		if len(vals) > 4 {
+			idle += vals[4]
+		}
+		var total uint64
+		for _, v := range vals {
+			total += v
+		}
+		return cpuSample{idle: idle, total: total}, true
+	}
+	return cpuSample{}, false
+}
+
+func readCPUTemp() (*float64, string) {
+	zones, err := filepath.Glob("/sys/class/thermal/thermal_zone*/temp")
+	if err != nil {
+		return nil, ""
+	}
+
+	for _, p := range zones {
+		dir := filepath.Dir(p)
+		typBytes, _ := os.ReadFile(filepath.Join(dir, "type"))
+		typ := strings.ToLower(strings.TrimSpace(string(typBytes)))
+		if typ == "" || (!strings.Contains(typ, "cpu") && !strings.Contains(typ, "x86_pkg") && !strings.Contains(typ, "soc") && !strings.Contains(typ, "acpitz")) {
+			continue
+		}
+		if t, ok := parseMilliTemp(p); ok {
+			return &t, filepath.Base(dir)
+		}
+	}
+
+	for _, p := range zones {
+		if t, ok := parseMilliTemp(p); ok {
+			return &t, filepath.Base(filepath.Dir(p))
+		}
+	}
+	return nil, ""
+}
+
+func parseMilliTemp(path string) (float64, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(string(raw)), 64)
+	if err != nil {
+		return 0, false
+	}
+	temp := v / 1000.0
+	if temp <= 0 || temp >= 130 {
+		return 0, false
+	}
+	return round1(temp), true
+}
+
+func readDisk(mount string) DiskInfo {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(mount, &st); err != nil {
+		return DiskInfo{Mount: mount}
+	}
+	totalBytes := float64(st.Blocks) * float64(st.Bsize)
+	freeBytes := float64(st.Bavail) * float64(st.Bsize)
+	usedBytes := totalBytes - freeBytes
+	if usedBytes < 0 {
+		usedBytes = 0
+	}
+
+	const gib = 1024.0 * 1024.0 * 1024.0
+	pct := 0
+	if totalBytes > 0 {
+		pct = int((usedBytes / totalBytes) * 100.0)
+	}
+	return DiskInfo{
+		Mount:   mount,
+		TotalGB: round1(totalBytes / gib),
+		UsedGB:  round1(usedBytes / gib),
+		FreeGB:  round1(freeBytes / gib),
+		UsedPct: pct,
+	}
+}
+
+func round1(v float64) float64 {
+	return float64(int(v*10+0.5)) / 10.0
 }
 
 func readPower() PowerInfo {
