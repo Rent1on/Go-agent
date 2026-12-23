@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -50,6 +52,53 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+func readTrimmed(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func readPowerSnapshot() power.Snapshot {
+	base := "/sys/class/power_supply"
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return power.Snapshot{}
+	}
+
+	var acOnline bool
+	batPercent := -1
+
+	for _, e := range entries {
+		dir := filepath.Join(base, e.Name())
+		typ := readTrimmed(filepath.Join(dir, "type"))
+		online := readTrimmed(filepath.Join(dir, "online"))
+
+		switch typ {
+		case "Mains", "USB", "UPS":
+			if online == "1" {
+				acOnline = true
+			}
+		case "Battery":
+			if capStr := readTrimmed(filepath.Join(dir, "capacity")); capStr != "" {
+				if v, err := strconv.Atoi(capStr); err == nil {
+					batPercent = v
+				}
+			}
+		}
+	}
+
+	if batPercent < 0 {
+		batPercent = 0
+	}
+
+	return power.Snapshot{
+		AcOnline:       acOnline,
+		BatteryPercent: batPercent,
+	}
+}
+
 func main() {
 	loadDotEnv(".env")
 
@@ -63,6 +112,11 @@ func main() {
 		log.Fatal("AGENT_TOKEN must be set and at least 32 characters long")
 	}
 
+	hostName := strings.TrimSpace(os.Getenv("AGENT_NAME"))
+	if hostName == "" {
+		hostName, _ = os.Hostname()
+	}
+
 	dockerSock := os.Getenv("DOCKER_SOCK")
 	if dockerSock == "" {
 		dockerSock = "/var/run/docker.sock"
@@ -71,11 +125,15 @@ func main() {
 
 	_ = metrics.Collect()
 
+	powerWatcher := power.NewWatcher("server", hostName, 20, 15*time.Minute)
+
 	mux := http.NewServeMux()
 
 	mux.Handle("GET /api/v1/status", auth.Middleware(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, metrics.Collect())
 	})))
+
+	mux.Handle("GET /api/v1/events", auth.Middleware(token, power.EventsHandler(powerWatcher)))
 
 	mux.Handle("GET /api/v1/docker", auth.Middleware(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		list, err := dockerClient.ListContainers(r.Context())
@@ -128,7 +186,23 @@ func main() {
 	go func() {
 		log.Printf("server-agent listening on %s", listenAddr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatal("listen error: %v", err)
+			log.Fatalf("listen error: %v", err)
+		}
+	}()
+
+	watchCtx, watchCancel := context.WithCancel(context.Background())
+	defer watchCancel()
+
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				powerWatcher.Observe(readPowerSnapshot(), time.Now())
+			}
 		}
 	}()
 
@@ -136,6 +210,7 @@ func main() {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
 
+	watchCancel()
 	log.Println("shutting down agent...")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
