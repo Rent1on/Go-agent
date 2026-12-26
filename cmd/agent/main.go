@@ -83,6 +83,8 @@ func main() {
 	}
 	watcher := alerts.NewWatcher("server", hostName, 20, 15*time.Minute, eventsFile)
 
+	containers := alerts.NewContainerTracker(watcher)
+
 	mux := http.NewServeMux()
 
 	mux.Handle("GET /api/v1/status", auth.Middleware(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -105,6 +107,9 @@ func main() {
 		action := r.PathValue("action")
 		if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(35 * time.Second)); err != nil {
 			log.Printf("docker: set deadline: %v", err)
+		}
+		if action == "stop" || action == "restart" {
+			containers.Expect(id)
 		}
 		if err := dockerClient.Action(r.Context(), id, action); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -166,6 +171,27 @@ func main() {
 					BatteryPercent: p.BatteryPercent,
 					HasBattery:     p.HasBattery,
 				}, time.Now())
+			}
+		}
+	}()
+
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-ticker.C:
+				list, err := dockerClient.ListContainers(watchCtx)
+				if err != nil {
+					continue
+				}
+				states := make([]alerts.ContainerState, 0, len(list))
+				for _, c := range list {
+					states = append(states, alerts.ContainerState{ID: c.ID, Name: c.Name, State: c.State, Status: c.Status})
+				}
+				containers.Check(states, time.Now())
 			}
 		}
 	}()
