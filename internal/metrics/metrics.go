@@ -14,6 +14,7 @@ type PowerInfo struct {
 	ACOnline       bool   `json:"ac_online"`
 	BatteryPercent int    `json:"battery_percent"`
 	BatteryStatus  string `json:"battery_status"`
+	HasBattery     bool   `json:"-"`
 }
 
 type MemoryInfo struct {
@@ -62,7 +63,7 @@ func Collect() SystemStatus {
 		Status:  "ok",
 		UptimeS: readUptime(),
 		LoadAvg: readLoadAvg(),
-		Power:   readPower(),
+		Power:   ReadPower(),
 		Memory:  readMemory(),
 		Disk:    readDisk("/"),
 		CPU: CPUInfo{
@@ -213,7 +214,8 @@ func round1(v float64) float64 {
 	return float64(int(v*10+0.5)) / 10.0
 }
 
-func readPower() PowerInfo {
+// ReadPower: единое чтение питания для метрик и уведомлений
+func ReadPower() PowerInfo {
 	info := PowerInfo{BatteryStatus: "Unknown"}
 	base := "/sys/class/power_supply"
 
@@ -231,16 +233,21 @@ func readPower() PowerInfo {
 		supplyType := strings.TrimSpace(string(typeBytes))
 
 		switch supplyType {
-		case "Mains":
+		case "Mains", "USB", "UPS":
 			if b, err := os.ReadFile(filepath.Join(dir, "online")); err == nil {
 				if strings.TrimSpace(string(b)) == "1" {
 					info.ACOnline = true
 				}
 			}
 		case "Battery":
+			// батарейки мышек и гарнитур не считаем
+			if b, err := os.ReadFile(filepath.Join(dir, "scope")); err == nil && strings.TrimSpace(string(b)) == "Device" {
+				continue
+			}
 			if b, err := os.ReadFile(filepath.Join(dir, "capacity")); err == nil {
 				if v, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
 					info.BatteryPercent = v
+					info.HasBattery = true
 				}
 			}
 			if b, err := os.ReadFile(filepath.Join(dir, "status")); err == nil {

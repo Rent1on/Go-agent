@@ -1,2 +1,5 @@
 .env
-server-agent
+santinela
+./santinela
+events.json
+events.json.tmp
