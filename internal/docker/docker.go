@@ -35,7 +35,7 @@ func NewClient(sockPath string) *Client {
 	return &Client{
 		sockPath: sockPath,
 		http: &http.Client{
-			Timeout: 5 * time.Second,
+			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 					var d net.Dialer

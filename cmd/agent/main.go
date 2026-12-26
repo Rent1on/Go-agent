@@ -103,6 +103,9 @@ func main() {
 	mux.Handle("POST /api/v1/docker/{id}/{action}", auth.Middleware(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		action := r.PathValue("action")
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(35 * time.Second)); err != nil {
+			log.Printf("docker: set deadline: %v", err)
+		}
 		if err := dockerClient.Action(r.Context(), id, action); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
